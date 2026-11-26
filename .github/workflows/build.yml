@@ -1,7 +1,3 @@
-# Draft CI/CD workflow intended for repository: codexgpt497-ai/astral-builder
-# Required secret in codexgpt497-ai/astral-builder:
-#   ASTRAL_SOURCE_TOKEN (PAT with Contents: Read-only access to FahriAdison/Astral)
-
 name: Build Astral APK
 
 on:
@@ -15,7 +11,7 @@ on:
       build_variant:
         description: "Android build variant"
         required: false
-        default: "debug"
+        default: "release"
         type: choice
         options:
           - debug
@@ -46,6 +42,12 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Decode release keystore
+        if: ${{ inputs.build_variant == 'release' }}
+        run: |
+          echo "${{ secrets.ASTRAL_KEYSTORE_B64 }}" | base64 -d > /tmp/astral-release.keystore
+          chmod 600 /tmp/astral-release.keystore
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
@@ -55,12 +57,17 @@ jobs:
 
       - name: Build Release APK and run unit tests
         if: ${{ inputs.build_variant == 'release' }}
-        run: ./gradlew testReleaseUnitTest assembleRelease --no-daemon --stacktrace
+        run: >
+          ./gradlew testReleaseUnitTest assembleRelease --no-daemon --stacktrace
+          -Pastral.keystore.file=/tmp/astral-release.keystore
+          -Pastral.keystore.password=${{ secrets.ASTRAL_KEYSTORE_PASSWORD }}
+          -Pastral.key.alias=${{ secrets.ASTRAL_KEY_ALIAS }}
+          -Pastral.key.password=${{ secrets.ASTRAL_KEY_PASSWORD }}
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: Astral-${{ inputs.build_variant }}-${{ github.run_number }}
           path: app/build/outputs/apk/${{ inputs.build_variant }}/*.apk
-          retention-days: 7
+          retention-days: 30
           if-no-files-found: error
