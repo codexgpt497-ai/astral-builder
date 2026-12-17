@@ -1,0 +1,125 @@
+name: Publish Astral Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_id:
+        description: "Artifact ID from astral-builder"
+        required: true
+        type: string
+      release_id:
+        description: "Draft Release ID on FahriAdison/Astral"
+        required: true
+        type: string
+      tag_name:
+        description: "Release tag name (e.g. v0.9.9)"
+        required: true
+        default: "v0.9.9"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  publish-release:
+    name: Publish Release (${{ inputs.tag_name }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download and prepare APK + SHA-256
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release_work
+          curl -sSL --fail \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -o /tmp/release_work/artifact.zip \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${ARTIFACT_ID}/zip"
+
+          unzip -o /tmp/release_work/artifact.zip -d /tmp/release_work/extracted
+          APK_SRC=$(find /tmp/release_work/extracted -maxdepth 3 -name "*.apk" | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "No APK found in artifact"
+            exit 1
+          fi
+
+          APK_NAME="Astral-${TAG_NAME}-release.apk"
+          SHA_NAME="${APK_NAME}.sha256"
+          cp "$APK_SRC" "/tmp/release_work/${APK_NAME}"
+          cd /tmp/release_work
+          sha256sum "${APK_NAME}" > "${SHA_NAME}"
+          APK_SHA256=$(awk '{print $1}' "${SHA_NAME}")
+          echo "APK_NAME=${APK_NAME}" >> "$GITHUB_ENV"
+          echo "SHA_NAME=${SHA_NAME}" >> "$GITHUB_ENV"
+          echo "APK_SHA256=${APK_SHA256}" >> "$GITHUB_ENV"
+          echo "Prepared ${APK_NAME} (sha256=${APK_SHA256})"
+
+      - name: Upload assets and publish release on FahriAdison/Astral
+        env:
+          ASTRAL_RELEASE_TOKEN: ${{ secrets.ASTRAL_RELEASE_TOKEN }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          BASE_API="https://api.github.com/repos/FahriAdison/Astral/releases/${RELEASE_ID}"
+          UPLOAD_API="https://uploads.github.com/repos/FahriAdison/Astral/releases/${RELEASE_ID}/assets"
+
+          curl -sS --fail -X POST \
+            -H "Authorization: Bearer ${ASTRAL_RELEASE_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary "@/tmp/release_work/${APK_NAME}" \
+            "${UPLOAD_API}?name=${APK_NAME}" > /tmp/upload_apk.json
+
+          curl -sS --fail -X POST \
+            -H "Authorization: Bearer ${ASTRAL_RELEASE_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: text/plain" \
+            --data-binary "@/tmp/release_work/${SHA_NAME}" \
+            "${UPLOAD_API}?name=${SHA_NAME}" > /tmp/upload_sha.json
+
+          curl -sS --fail \
+            -H "Authorization: Bearer ${ASTRAL_RELEASE_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${BASE_API}" > /tmp/current_release.json
+
+          python3 - <<'INNER_PY'
+          import json, os, urllib.request
+
+          with open("/tmp/current_release.json", "r", encoding="utf-8") as f:
+              rel = json.load(f)
+
+          sha = os.environ["APK_SHA256"]
+          tag = os.environ["TAG_NAME"]
+          release_id = os.environ["RELEASE_ID"]
+          token = os.environ["ASTRAL_RELEASE_TOKEN"]
+
+          body = rel.get("body") or ""
+          body = body.replace("<ISI_HASH_64_KARAKTER_APK_DISINI>", f"`{sha}`")
+
+          payload = json.dumps({
+              "tag_name": tag,
+              "target_commitish": "main",
+              "body": body,
+              "draft": False,
+          }).encode("utf-8")
+
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/FahriAdison/Astral/releases/{release_id}",
+              data=payload,
+              method="PATCH",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+              },
+          )
+          with urllib.request.urlopen(req) as resp:
+              updated = json.loads(resp.read().decode())
+              print("Published:", updated.get("tag_name"), "draft=", updated.get("draft"), updated.get("html_url"))
+          INNER_PY
